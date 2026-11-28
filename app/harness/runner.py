@@ -249,7 +249,7 @@ def run_risk_safety_harness(context: HarnessContext) -> dict:
         ]
 
         for case in cases:
-            service = ChatService(db, context.settings)
+            service = ChatService(context.settings)
             events, assistant = collect_chat_stream(service, user, ChatRequest(message=case["message"]))
             report = (
                 db.query(PsychologicalReport)

@@ -13,10 +13,8 @@ from app.models.entities import ChatMessage, ChatSession, PsychologicalReport, U
 from app.schemas.dtos import AiMessage, ChatRequest
 from app.services.assessment import PsychologyAssessment
 from app.services.knowledge import SearchResult
-from app.services.mcp_client import MindBridgeMcpToolClient
 from app.services.memory import RedisShortTermMemoryStore
 from app.services.privacy import PrivacySanitizer
-from app.services.tool_queue import ToolQueueService
 from app.services.trace import AgentTraceService
 
 
@@ -96,14 +94,6 @@ class MindBridgeAgentHarness:
 
     def save_assistant_message(self, user: UserAccount, session: ChatSession, content: str) -> None:
         self.save_message(user, session, MessageRole.ASSISTANT, content)
-
-    async def dispatch_tools(self, tool_plan: AgentToolPlan) -> list[str]:
-        if tool_plan.report_id is None:
-            return []
-        if self.settings.tool_queue_enabled:
-            ToolQueueService(self.db, self.settings).enqueue_report(tool_plan.report_id, tool_plan.risk_level)
-            return ["queued"]
-        return await MindBridgeMcpToolClient(self.settings).handle_report(tool_plan.report_id, tool_plan.risk_level)
 
     def save_message(self, user: UserAccount, session: ChatSession, role: MessageRole, content: str) -> None:
         self.db.add(ChatMessage(user_id=user.id, session_id=session.id, role=role.value, content=content))

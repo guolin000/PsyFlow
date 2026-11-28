@@ -1,12 +1,43 @@
 # PsyFlow｜多 Agent 心理健康服务平台
 
+PsyFlow 面向校园心理支持场景。学生端提供流式对话和历史会话，辅导员后台提供心理报告、风险个案、工具执行记录和 Agent 运行轨迹。对话由事件驱动的多 Agent 协作处理，按需检索校园知识库。
+
+## 本地快速体验
+
+本地演示使用 SQLite、Mock 模型和内置知识库，无需启动 MySQL、Redis 或 Ollama。建议使用与 CI 和 Docker 一致的 Python 3.12。
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+mkdir -p target
+
+DATABASE_URL=sqlite:///./target/psyflow-demo.sqlite3 \
+AI_PROVIDER=mock \
+REDIS_URL=redis://127.0.0.1:6379/15 \
+KNOWLEDGE_VECTOR_ENABLED=false \
+KNOWLEDGE_VECTOR_REQUIRED=false \
+TOOL_QUEUE_ENABLED=true \
+ALERT_EMAIL_DELIVERY_MODE=log \
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8080
+```
+
+打开 [登录页](http://127.0.0.1:8080/) 并使用初始演示账号。首次启动会创建数据库表、演示账号和内置知识库。
+
+| 角色 | 用户名 | 密码 |
+| --- | --- | --- |
+| 学生 | `student` | `student123` |
+| 辅导员管理员 | `admin` | `admin123` |
+
+用 `curl -fsS http://127.0.0.1:8080/actuator/health` 检查服务是否启动，也可以打开 [API 文档](http://127.0.0.1:8080/docs)。演示账号仅供本机测试。
+
 ## 技术栈
 
 ```text
 语言：Python
 Web 框架：FastAPI
 服务运行：Uvicorn / ASGI
-数据库：MySQL，SQLAlchemy ORM，PyMySQL 驱动
+数据库：MySQL / SQLite，SQLAlchemy ORM，MySQL 使用 PyMySQL 驱动
 短期记忆：Redis
 配置管理：pydantic-settings，.env
 AI 接入：Ollama，本地微调 GGUF 模型，OpenAI-compatible API，Mock Provider
@@ -39,8 +70,7 @@ app/
 └── static/          # 原生前端页面
 
 models/mindbridge-qwen2.5-7b-ft/
-├── Modelfile        # Ollama 模型定义
-└── README.md        # GGUF 模型放置说明
+└── Modelfile        # Ollama 模型定义
 
 scripts/
 ├── run-dev.sh
@@ -72,17 +102,7 @@ TURN_STARTED
 
 ## 安装依赖
 
-```bash
-pip install -r requirements.txt
-```
-
-`requirements.txt` 已包含：
-
-```text
-chromadb
-pymysql
-redis
-```
+依赖安装命令见[本地快速体验](#本地快速体验)。使用默认 MySQL 和 Ollama 环境时，可从 `.env.example` 复制一份 `.env`，按下文修改数据库、Redis 和模型配置。
 
 `AGENT_FRAMEWORK` 仍会读取环境变量，但当前只支持 `event_driven_multi_agent`。历史值或未知值会在状态接口中标记为 fallback，并实际使用事件驱动 runtime。
 
@@ -106,14 +126,14 @@ REDIS_MEMORY_TTL_SECONDS=86400
 REDIS_MEMORY_MAX_MESSAGES=40
 ```
 
-完整聊天记录写入 MySQL 的 `chat_sessions`、`chat_messages` 等表。Redis 只保存每个会话最近 `REDIS_MEMORY_MAX_MESSAGES` 条短期上下文，并通过 `REDIS_MEMORY_TTL_SECONDS` 自动过期。
+完整聊天记录写入业务数据库的 `chat_sessions`、`chat_messages` 等表。Redis 保存每个会话最近 `REDIS_MEMORY_MAX_MESSAGES` 条脱敏后的短期上下文，并通过 `REDIS_MEMORY_TTL_SECONDS` 自动过期。Redis 缓存未命中或不可用时，需要历史上下文的 Agent 会从业务数据库读取最近消息。
 
 ## Docker Compose 一键启动
 
 仓库提供 `Dockerfile` 和 `docker-compose.yml`，会启动：
 
-- `mysql`：MySQL 8.4，容器内端口 `3306`，宿主机映射 `13306`
-- `redis`：Redis 7，容器内端口 `6379`，宿主机映射 `16379`
+- `mysql`：MySQL 8.0，容器内端口 `3306`，宿主机映射 `13306`
+- `redis`：Redis 7.2，容器内端口 `6379`，宿主机映射 `16379`
 - `app`：MindBridge FastAPI 服务，宿主机端口 `8080`
 
 默认配置会让应用容器访问宿主机 Ollama：
@@ -290,6 +310,10 @@ curl -N -u student:student123 \
   http://127.0.0.1:8080/api/chat/stream
 ```
 
+流依次发送 `meta`、回复 `token` 和 `done` 事件。续聊时在下一次请求的 JSON 中传入 `meta` 返回的 `sessionId`。学生可以通过 `GET /api/chat/sessions` 查看自己的会话列表，或通过 `GET /api/chat/sessions/{session_id}` 读取对应历史消息。
+
+同步 Agent 编排、消息写入和工具入队在线程池中运行，模型回复通过异步 SSE 传输。数据库会话按阶段关闭，在等待模型输出 token 时，聊天请求会把连接归还给连接池。同一进程可以在一轮聊天等待同步模型或存储操作时继续处理健康检查等请求。
+
 高风险示例，会触发心理报告、风险个案创建和预警工具计划；Excel 保留为台账输出，邮件/log 是预警通道之一：
 
 ```bash
@@ -387,10 +411,15 @@ target/multi-agent-comparison-report.json
 
 ## 单元测试
 
-当前 `tests/` 里的基础回归用例使用 Python 标准库 `unittest`，不依赖 `pytest`：
+基础回归用例使用 Python 标准库 `unittest`。可用与 CI 一致的 SQLite、Mock 模型和本地关键词检索配置运行。
 
 ```bash
-python -m unittest discover -s tests
+mkdir -p target
+AI_PROVIDER=mock \
+DATABASE_URL=sqlite:///./target/ci-test.sqlite3 \
+REDIS_URL=redis://127.0.0.1:6379/15 \
+KNOWLEDGE_VECTOR_ENABLED=false \
+python -m unittest discover -s tests -v
 ```
 
 ## Agent Runtime Harness

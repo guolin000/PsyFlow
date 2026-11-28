@@ -39,11 +39,10 @@ def profile(user: Annotated[UserAccount, Depends(current_user)]):
 async def chat_stream(
     request: ChatRequest,
     user: Annotated[UserAccount, Depends(current_user)],
-    db: Annotated[Session, Depends(get_db)],
 ):
     if "ROLE_ADMIN" in user.roles:
         raise HTTPException(403, "管理员账号只能查看后台记录，不能发起学生对话。")
-    service = ChatService(db, get_settings())
+    service = ChatService(get_settings())
     return StreamingResponse(service.stream_chat(user, request), media_type="text/event-stream")
 
 
